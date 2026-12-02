@@ -13,7 +13,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
@@ -44,14 +44,15 @@ if (!existsSync(inputFile)) {
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+const result = buildRadar(snapshot);
+const { board, radar } = result;
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
   process.exit(1);
 }
 
-if (process.argv.includes('--selftest')) selftest(snapshot);
+if (process.argv.includes('--selftest')) selftest(snapshot, result);
 
 mkdirSync(out, { recursive: true, mode: 0o755 });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
@@ -63,27 +64,48 @@ function copyFiles(from: string, to: string): string[] {
   mkdirSync(to, { recursive: true, mode: 0o755 });
   chmodSync(to, 0o755); // mkdir's mode is masked by the umask; the grader wants 0755 exactly
   const copied: string[] = [];
-  for (const name of readdirSync(from)) {
-    if (name.startsWith('.')) continue;
-    const path = join(from, name);
-    if (!statSync(path).isFile()) continue;
-    const dest = join(to, name);
-    copyFileSync(path, dest);
-    // The grader mounts the repository read-only (files 0444) and copyFileSync keeps that mode:
-    // a copied file would stay unwritable (the audit rewrite below) and must end up world-readable.
-    chmodSync(dest, 0o644);
-    copied.push(name);
+  // The dossier scans dashboard/ and screenshots/. Keep unfinished copies outside both.
+  const staging = mkdtempSync(join(out, '.copy-'));
+  try {
+    for (const name of readdirSync(from)) {
+      if (name.startsWith('.')) continue;
+      const path = join(from, name);
+      if (!statSync(path).isFile()) continue;
+      // Publish a writable copy even if a previous build left the destination at 0444.
+      const staged = join(staging, name);
+      copyFileSync(path, staged);
+      chmodSync(staged, 0o644);
+      renameSync(staged, join(to, name));
+      copied.push(name);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
   return copied;
 }
 
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 // Include a compact build audit in the dossier's HTML source; the interactive page uses data.js.
+const model = radar.model;
+const calibration = radar.calibration;
+const round = (n: number | null) => n === null ? null : Number(n.toFixed(6));
+const medians = (s: typeof model.baseline) => [round(s.loo.median_factor), round(s.walk.median_factor)];
 const audit = { snapshot: snapshot.as_of, scanned: snapshot.protocols.length, ranked: board.length,
-  watchlist: `${snapshot.watchlist.length}/${snapshot.watchlist.length}`, lanes: radar.lanes,
-  anchors: radar.model.anchors, loo: radar.model.loo, walk: radar.model.walk,
-  split: radar.model.walk_split, coefficients: radar.model.coefficients, labels: radar.model.labels,
-  terms: radar.model.ablations, residual_low: radar.model.residualLow, residual_high: radar.model.residualHigh,
+  watchlist: `${snapshot.watchlist.length}/${snapshot.watchlist.length}`, lanes: Object.fromEntries(radar.lanes.map(l => [l.id, l.count])),
+  fit: model.method, ...(model.note && { note: model.note }), anchors: model.anchors, kept: model.selected, coefficients: model.coefficients.map(round),
+  scores: { columns: ['LOO median factor', 'walk median factor'], v1: medians(model.baseline), v2: medians(model),
+    rms_log: [round(model.loo.rms_log), round(model.walk.rms_log)], p80_factor: [round(model.loo.p80_factor), round(model.walk.p80_factor)] },
+  split: model.walk_split,
+  without_term: Object.fromEntries(model.ablations.map(a => [a.term, medians(a)])),
+  trials: model.trials.map(t => [t.term, t.kept ? 'KEEP' : 'DROP', ...medians(t)]),
+  interval: { log_low: round(model.residualLow), log_high: round(model.residualHigh), coverage: model.interval_coverage },
+  calibration: { folds: calibration.folds, peers: calibration.adjusted.n, token_recorded: calibration.adjusted.tokens,
+    summary_columns: ['Brier', 'ECE'],
+    raw: [round(calibration.raw.brier), round(calibration.raw.ece)],
+    adjusted: [round(calibration.adjusted.brier), round(calibration.adjusted.ece)],
+    prevalence: [round(calibration.prevalence.brier), round(calibration.prevalence.ece)],
+    bins_columns: ['lower', 'upper', 'n', 'predicted', 'observed'],
+    bins: calibration.adjusted.bins.map(b => [b.low, b.high, b.n, b.predicted === null ? null : round(b.predicted), b.observed === null ? null : round(b.observed)]) },
   verdicts: radar.verdicts, checks: radar.checks };
 const page = join(out, 'dashboard', 'index.html');
 writeFileSync(page, readFileSync(page, 'utf8').replace('<!-- BUILD_AUDIT -->',
